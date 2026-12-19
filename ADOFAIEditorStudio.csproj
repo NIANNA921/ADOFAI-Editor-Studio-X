@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net48</TargetFramework>
-    <!-- 可通过 -p:GameDir="游戏安装目录" 指定游戏目录；默认读取常见 Steam 安装位置。 -->
+    <!-- 用 -p:GameDir="游戏安装目录" 指定游戏目录；默认读取本机 Steam 安装位置。 -->
     <GameDir Condition="'$(GameDir)' == ''">E:\SteamLibrary\steamapps\common\A Dance of Fire and Ice</GameDir>
     <LangVersion>7.3</LangVersion>
     <OutputType>Library</OutputType>
@@ -9,7 +9,7 @@
     <RootNamespace>ADOFAIEditorStudio</RootNamespace>
     <!-- 和 Info.json 的 Version 保持一致。UMM 用的是 Info.json 那个，
          这里只是程序集版本，两边对不上会让人分不清哪个是真的。 -->
-    <Version>0.95.0</Version>
+    <Version>0.97.0</Version>
     <Nullable>disable</Nullable>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <!-- ImGui 已整体删除（2026-10-24），不再需要 unsafe 代码。 -->
@@ -44,20 +44,20 @@
       <HintPath>$(GameDir)\A Dance of Fire and Ice_Data\Managed\UnityModManager\UnityModManager.dll</HintPath>
       <Private>false</Private>
     </Reference>
-    <Reference Include="UnityEngine">
-      <HintPath>$(GameDir)\A Dance of Fire and Ice_Data\Managed\UnityEngine.dll</HintPath>
-      <Private>false</Private>
-    </Reference>
-    <Reference Include="UnityEngine.CoreModule">
-      <HintPath>$(GameDir)\A Dance of Fire and Ice_Data\Managed\UnityEngine.CoreModule.dll</HintPath>
-      <Private>false</Private>
-    </Reference>
-    <Reference Include="UnityEngine.UnityWebRequestModule">
+        <Reference Include="UnityEngine.UnityWebRequestModule">
       <HintPath>$(GameDir)\A Dance of Fire and Ice_Data\Managed\UnityEngine.UnityWebRequestModule.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="UnityEngine.UnityWebRequestAudioModule">
       <HintPath>$(GameDir)\A Dance of Fire and Ice_Data\Managed\UnityEngine.UnityWebRequestAudioModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+<Reference Include="UnityEngine">
+      <HintPath>$(GameDir)\A Dance of Fire and Ice_Data\Managed\UnityEngine.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(GameDir)\A Dance of Fire and Ice_Data\Managed\UnityEngine.CoreModule.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="UnityEngine.AudioModule">
@@ -115,6 +115,10 @@
     </Reference>
     <Reference Include="Unity.TextMeshPro">
       <HintPath>$(GameDir)\A Dance of Fire and Ice_Data\Managed\Unity.TextMeshPro.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityFileDialog">
+      <HintPath>$(GameDir)\A Dance of Fire and Ice_Data\Managed\UnityFileDialog.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="UnityEngine.AssetBundleModule">

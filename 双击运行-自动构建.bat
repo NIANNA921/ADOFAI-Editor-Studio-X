@@ -13,7 +13,7 @@ echo.
 if errorlevel 1 (
   echo [FAILED] Build did not finish. Please send the error above.
 ) else (
-  echo [OK] Mod package is in the dist folder.
+  echo [OK] dist contains mod, source and patcher.
 )
 echo.
 pause

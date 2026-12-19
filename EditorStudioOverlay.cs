@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
@@ -1703,6 +1703,10 @@ namespace ADOFAIEditorStudio
             // 尖峰帧上 Overlay.U 会冲到 5~19ms 而域只有 2~4ms —— 说明钱花在
             // 下面这些"界面刷新"上，但看不出是哪一段。这里把 UpdateCore 切成
             // 五段，尖峰帧一眼就能点名。收口时整段删掉。
+            // 【临时探针·A 之前那段】原来 `__mark` 取了之后到 `OU.A` 才第一次
+            // 记录，中间这一整段是盲区 —— 实测 `Overlay.U` 4.78ms 而 A~E
+            // 加起来只有 0.2ms，差的那 4.5ms 就藏在这里。逐段记上，尖峰帧
+            // 才能点名是谁。
             long __mark = System.Diagnostics.Stopwatch.GetTimestamp();
 
             // **物理抑制放在最前面，早于 `settings == null` 的提前返回。**
@@ -1710,15 +1714,18 @@ namespace ADOFAIEditorStudio
             // 状态机；把它挂在设置对象后面，等于让"设置没配好"这种与物理
             // 无关的情况也能把还原逻辑一起跳过。
             PhysicsStepSuppressor.Tick();
+            __mark = MarkSpan("OU.P0", __mark);
             if (settings == null)
             {
                 return;
             }
             // 帧耗时诊断：开关关着时它内部第一行就返回。
             PreviewDiagnostics.Tick();
+            __mark = MarkSpan("OU.P1", __mark);
             // 【临时探针·游戏自身每帧回调】把「没人认领的那 1.3~1.5ms」拆到
             // 具体行为上。同样只在 VerboseDiagnostics 打开时工作。
             BehaviourProbe.Tick();
+            __mark = MarkSpan("OU.P2", __mark);
             // 工作台是否可见 —— 和 St.Play 一起，日志里的每个样本才归得了类。
             PreviewDiagnostics.NoteVisible(visible);
             // 帧率跳动日志：自己一个开关，和上面那份诊断报表互不影响。
@@ -1732,6 +1739,7 @@ namespace ADOFAIEditorStudio
             {
                 LogLargeSurfacesOnce();
             }
+            __mark = MarkSpan("OU.P3", __mark);
 
             // 临时状态到期就撤掉。见 SetTransientStatus。
             if (statusTransient && Time.unscaledTime >= statusClearAt)
@@ -1748,6 +1756,7 @@ namespace ADOFAIEditorStudio
                 }
                 return;
             }
+            __mark = MarkSpan("OU.P4", __mark);
 
             // **快捷键已经取消**：工作台改由编辑器里那颗悬浮球打开
             // （见 `EditorImGuiBridge.DrawFloatingBall`）。
@@ -2151,9 +2160,21 @@ namespace ADOFAIEditorStudio
             float x = 18f;
             x = AddMenuButton(parent, "文件", x, y, FileMenuEntries());
             x = AddMenuButton(parent, "工程", x, y, ProjectMenuEntries());
+            // 画中画入口：视频转逐帧装饰物的独立窗口。
+            x = AddMenuButton(parent, "画中画", x, y, OpenPictureInPictureWindow);
             // 「偏好」已经并进设置窗口的左侧列表，这里的菜单按钮不再保留。
             // 「设置」不再是下拉：点一下直接开窗口（用户 2026-10-26 的要求）。
             AddMenuButton(parent, "设置", x, y, OpenSettingsWindow);
+        }
+
+        private void OpenPictureInPictureWindow()
+        {
+            if (!IsEditMode)
+            {
+                SetTransientStatus(ReadOnlyEditMessage, 3f);
+                return;
+            }
+            PictureInPictureWindow.Open(this);
         }
 
         private float AddMenuButton(RectTransform parent, string name, float x, float y,
@@ -3154,6 +3175,20 @@ namespace ADOFAIEditorStudio
         {
             "<size=20>v" + ModVersion + " 更新内容</size>",
             "",
+            "0.97.0 · 画中画 / 时间轴编组",
+            "· 菜单新增「画中画」：选择 ffmpeg 和视频，每帧生成一个装饰物，用显隐事件拼视频。",
+            "· 性能优先最多 15fps；质量优先按原视频帧率，界面会显示性能警告。",
+            "· 所有帧事件挂在起始格；angleOffset 按原生公式（180°=1拍）换算，事件间隔恒定。",
+            "· ffmpeg 路径会记住；没设置时提供下载入口和文件选择。",
+            "· 编组块使用事件块的 TimelineMarker，创建时先重叠再折叠，删除编组会连带删除事件。",
+            "· 恢复 AES 原生被隐藏的编组铅笔按钮：工具栏铅笔，点节点圈住事件后回车闭合。",
+            "· 开发者页新增「清空媒体缓存」，同时清理内存缩略图和磁盘缓存。",
+            "",
+            "0.96.0 · 适配 AES 0.41.0 / 一键补丁",
+            "· 合并 AES 0.41.0 上游改动：时间轴惯性/中键截断、设置事件识别、开发者页探针与布局。",
+            "· 保留 0.95 的时间轴波形、重音吸附、纸白淡紫主题、联机自动同步与圆角模式按钮。",
+            "· 自动补丁程序同步到 0.96.0；恢复一键构建，拖入 AES 源码后先输入本次版本号。",
+            "",
             "0.95.0 · 波形 / 浅色 UI / 联机",
             "· 纸白淡紫：新增浅色主题，白色面板 + 淡紫强调；使用 Microsoft YaHei Light，关闭合成粗体；设置 → 常规设置 → 界面主题可切换。",
             "· 浅色 UI 细节：顶部模式改成圆角按钮（NEXT 同步），版本页使用纸白专属 logo，帮助页加群提示移到底部。",
@@ -3265,24 +3300,50 @@ namespace ADOFAIEditorStudio
             "· 撤销重做：工作台有自己的历史 —— 拖进来的装饰物、批量改动、",
             "   拖块改的时间，都能一次撤回。",
             "· Ctrl+S 保存：走原生 SaveLevel，存出来和原版逐字节一样；排版一起存进 .aesprj。",
-            "· 入口按钮：编辑器左下角那颗圆形按钮（或 F8）打开工作台。",
+            "· 入口按钮：编辑器左下角那颗圆形按钮打开工作台；没有键盘快捷键。",
             "· 固定 / 自由排版：设置窗口 → 常规设置，或 Ctrl+L。固定按事件类型自动分层，自由由你拖。",
             "",
+            "<size=17>画中画</size>",
+            "菜单 → 画中画：选择 ffmpeg、视频、起始格、tag、缩放。",
+            "性能优先 ≤15fps；质量优先按原视频帧率，可能生成大量 PNG。",
+            "每帧一个装饰物，换帧用两条 MoveDecorations 显隐；动画 tag 和 _move 分开。",
+            "生成后自动建立「画中画 · tag」编组并折叠。",
+            "",
+            "<size=17>时间轴编组</size>",
+            "底层是 AES 原生模块（Module）系统；AESX 增加自动建组、动画和事件块渲染。",
+            "Ctrl+G：框选 / Ctrl+点选多个事件后创建编组，先重叠再折叠。",
+            "双击编组块展开 / 折叠；右键重命名、复制、剪切、删除。",
+            "「删除编组和事件」会删除编组及内部全部事件。",
+            "编组只在当前会话；不写入 .aesprj。",
+            "",
+            "<size=17>编组铅笔（原生隐藏功能已恢复）</size>",
+            "时间轴工具栏铅笔按钮：点节点圈住事件。",
+            "Enter 或点回第一个节点闭合；Esc 取消；Backspace 撤销上一个节点。",
+            "节点自动贴格线和整行。",
+            "",
+            "<size=17>时间轴波形 / 标尺</size>",
+            "标尺 44px，波形占顶部 28px；事件行从 44px 以下开始。",
+            "编组块不能拖进波形区域。",
+            "",
             "<size=17>快捷键</size>",
-            "F8                工作台开 / 关",
-            "Esc               关闭工作台（游玩中则是退出游玩）",
             "Space             播放 / 暂停",
+            "Esc               关闭工作台；铅笔模式下取消绘制",
             "Ctrl+Z            撤销",
             "Ctrl+Y            重做（Ctrl+Shift+Z 同）",
             "Ctrl+S            保存（谱面 + 排版）",
             "Ctrl+Alt+S        只保存排版（.aesprj）",
-            "Ctrl+K            定位到播放头（横向滚过去）",
-            "Ctrl+L            固定排版 / 自由排版",
             "Ctrl+C / X / V    复制 / 剪切 / 粘贴选中的事件",
-            "Delete / Backspace  删除选中",
+            "Delete            删除选中事件（选中编组时删除编组和事件）",
             "Shift+C           清除全部选中",
-            "Ctrl+左键         点选加选；从空白处拖动则框选",
-            "点空白处          清除全部选中",
+            "Ctrl+G            创建编组（先框选 / 多选事件）",
+            "Ctrl+J            点轨道定位开关",
+            "Ctrl+K            定位到播放头",
+            "Ctrl+L            固定排版 / 自由排版",
+            "Ctrl+左 / 右       选中事件整体移一格",
+            "Ctrl+上 / 下       选中事件整体移一行",
+            "Ctrl+O            打开谱面（原生）",
+            "Ctrl+Shift+S      另存谱面（原生）",
+            "F9                导出当前装饰物状态到日志（开发者）",
             "",
             "<size=16>时间轴</size>",
             "滚轮              上下滚；没有纵向可滚时左右滚",
@@ -3290,7 +3351,24 @@ namespace ADOFAIEditorStudio
             "中键拖动          平移",
             "Ctrl+滚轮         缩放（Ctrl+= / Ctrl+- 同，Ctrl+0 复位）",
             "Alt+滚轮          行高（Alt+= / Alt+- 同）",
+            "拖块              改时间；拖左右边缘改时长",
+            "拖块时 Alt        临时关闭格 / 波形吸附",
+            "拖块时 Shift      把块单独拖出编组",
+            "双击编组内事件块   把块从编组里拎出来",
             "点标尺 / 播放头   拖动定位",
+            "点空白处          清除全部选中",
+            "",
+            "<size=16>编组铅笔</size>",
+            "左键              落节点；拖已有节点",
+            "Enter             闭合多边形",
+            "点回第一个节点     闭合多边形",
+            "Backspace         撤销上一个节点",
+            "Esc               取消整次绘制",
+            "",
+            "<size=16>开发者</size>",
+            "设置 → 开发者：装饰物探针、遮罩开关、轨道探针、帧率日志、",
+            "导出装饰物状态、清空媒体缓存。",
+            "F9 导出当前装饰物状态到日志。",
             "",
             "<size=16>调色盘</size>",
             "拖方块 / 色相条 / 透明度条选色，松手才写进谱面；",
@@ -3685,7 +3763,8 @@ namespace ADOFAIEditorStudio
                 + "轨道探针：每 0.5 秒记录一遍轨道格的渲染器与屏幕坐标，用来查「轨道不见了」。\n"
                 + "轨道覆盖探针：播放头每进一格，列出覆盖它的 MoveTrack 事件（范围/不透明度/缓动）。\n"
                 + "简化遮罩：不裁剪，所有装饰物直接画；旧版遮罩：开 = SpriteMask，关 = V15 合成。\n"
-                + "帧率日志：每秒三行，含平均帧率、本段最差帧、掉帧数、当前格与播放状态。",
+                + "帧率日志：每秒三行，含平均帧率、本段最差帧、掉帧数、当前格与播放状态。\n"
+                + "清空媒体缓存：删掉内存缩略图和磁盘缓存，下一次进工程会重新生成。",
                 UiType.Body, TextMuted, TextAlignmentOptions.TopLeft, false);
             hint.overflowMode = TextOverflowModes.Overflow;
 
@@ -3697,6 +3776,19 @@ namespace ADOFAIEditorStudio
                 delegate { Preview.Domains.DecorationCorePreviewDomain.DumpAll(); },
                 out dumpLabel);
             dumpLabel.fontSize = UiType.Body;
+
+            // 原生 SettingsMenuEntries 里一直留着「清空媒体缓存」，但没有入口。
+            // 这里把它接到开发者页：内存缩略图和磁盘缓存一起清。
+            TextMeshProUGUI cacheLabel;
+            CreateButton("ClearMediaCache", settingsDeveloperPage, 196f, 452f, 180f, 32f,
+                "清空媒体缓存", false,
+                delegate
+                {
+                    ClearMediaCacheEverywhere();
+                    SetTransientStatus("已清空媒体缓存", 3f);
+                },
+                out cacheLabel);
+            cacheLabel.fontSize = UiType.Body;
 
             RefreshSettingsSwitches();
         }

@@ -40,8 +40,6 @@ namespace ADOFAIEditorStudio
             EditorPlaybackBridge.InstallInputPatch();
             // 版本闸门。低于清单要求的 min 就自动下载新版、
             // 覆盖、重启游戏，用户不用做任何事。
-            // AESX 是独立分支：不再走上游 AES 的自动更新清单，避免被官方包覆盖。
-            // 需要自动更新时，接 AESX 自己的 version.json 清单。
             // VersionGate.Check(modEntry);
             // 清掉上一次崩溃留下的联机会话副本。
             Multiplayer.ChartTransfer.SweepLeftoversInBackground();

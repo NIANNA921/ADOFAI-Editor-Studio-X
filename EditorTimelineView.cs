@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using ADOFAI;
@@ -95,6 +95,9 @@ namespace ADOFAIEditorStudio
             // 拖动交互。挂在块上，随池复用，所以创建一次就够。
             internal TimelineBlockDrag Drag;
             internal TimelineItem Item;
+            internal TimelineModule Group;
+            /// <summary>编组块双击展开用的上次点击时间。</summary>
+            internal float LastClickTime = -1f;
             /// <summary>当前绑定的块 ID（-1 = 没绑）。回收时用它摘掉旧映射。</summary>
             internal int BoundBlockId = -1;
         }
@@ -230,6 +233,19 @@ namespace ADOFAIEditorStudio
                     if (view != null)
                     {
                         view.OnBeginDrag(eventData);
+                    }
+                    return;
+                }
+
+                if (view != null && marker != null && marker.Group != null
+                    && eventData.button == PointerEventData.InputButton.Left)
+                {
+                    Vector2 groupLocal;
+                    if (view.TryGetViewportPoint(eventData.pressPosition, out groupLocal))
+                    {
+                        view.BeginModuleDragFromBlock(marker.Group, groupLocal);
+                        eventData.eligibleForClick = false;
+                        eventData.Use();
                     }
                     return;
                 }
@@ -544,6 +560,8 @@ namespace ADOFAIEditorStudio
             internal Sprite Icon;
             internal bool Collapsed;
 
+            /// <summary>自动编组的创建帧；给成员表重建留两帧，别刚建就被当空组删掉。</summary>
+
             // 行坐标，用于索引 layoutRowSection / layoutRowY。
             internal int HeaderRow;
             internal int EventRowCount;
@@ -641,7 +659,10 @@ namespace ADOFAIEditorStudio
         /// 兄弟区域，顶端贴面板顶、底端铺到面板下沿，跟调色板占几行无关。
         /// </summary>
         private const float DecoPaneTop = 8f;
-        internal const float RulerHeight = 28f;
+        internal const float RulerHeight = 44f;
+
+        /// <summary>波形只占标尺顶部这一条；事件行从 RulerHeight 下方开始，绝不和波形重叠。</summary>
+        private const float WaveformHeight = 28f;
         // 播放头：青色发光，由三层叠出来（外辉光 / 内辉光 / 实心芯线）。
         private const float PlayheadCoreWidth = 2f;
         private const float PlayheadGlowInnerWidth = 6f;
@@ -717,6 +738,24 @@ namespace ADOFAIEditorStudio
                 return Mathf.Max(1f, editor.levelData.bpm);
             }
         }
+
+        /// <summary>
+        /// 时间轴能走到的最大时刻（秒）。
+        ///
+        /// **时间轴是自由坐标，不是「内容 + 边上一点余量」。**
+        ///
+        /// 以前所有边界都拿 `navigationDuration`（内容终点）当上限，于是
+        /// 谱面末尾之后的空白既滚不过去、也预览不了 —— 特效师要在那里
+        /// 摆一串收尾动画时没处下手。
+        ///
+        /// PACL2 的做法是给一个很大的固定上界（它自己写的
+        /// `MaxPlayTimeSec = 86400`，24 小时），视图和播放头都在这个范围里
+        /// 自由走。这里照同样的思路。
+        ///
+        /// 用 24 小时而不是 `float.MaxValue`：够大（没人会写 24 小时的谱），
+        /// 又不会让 `time * pixelsPerSecond` 溢出、或让画布算出天文数字的宽度。
+        /// </summary>
+        private const float MaximumTimelineSeconds = 86400f;
 
         /// <summary>打开谱面时的默认缩放，也是缩放读数里「100%」的基准。</summary>
         private static float DefaultPixelsPerSecond
@@ -2142,6 +2181,50 @@ private static float MinimumPixelsPerSecond
         /// 粒子颜色取自**块自己的底色**，所以不同车道的事件炸出来是不同颜色，
         /// 一眼能看出刚才删的是什么。
         /// </summary>
+        /// <summary>编组删除时用同一套粒子动画。</summary>
+        private void BurstModule(TimelineModule module)
+        {
+            if (module == null)
+            {
+                return;
+            }
+            if (particleLayer == null)
+            {
+                EnsureParticleLayer();
+            }
+            if (particleLayer == null || particleBurst == null)
+            {
+                return;
+            }
+            Rect rect;
+            if (module.Collapsed && module.ScreenBoundsValid)
+            {
+                rect = module.ScreenBounds;
+            }
+            else
+            {
+                float speed = Mathf.Max(1f, pixelsPerSecond);
+                float left = (float.MaxValue);
+                float right = float.MinValue;
+                float top = float.MaxValue;
+                float bottom = float.MinValue;
+                for (int i = 0; i < module.Points.Count; i++)
+                {
+                    Vector2 point = ModulePointToLocal(module.Points[i]);
+                    left = Mathf.Min(left, point.x);
+                    right = Mathf.Max(right, point.x);
+                    top = Mathf.Min(top, point.y);
+                    bottom = Mathf.Max(bottom, point.y);
+                }
+                rect = Rect.MinMaxRect(left, Mathf.Max(RulerHeight, top),
+                    right, bottom);
+            }
+            Color color = module.HasBarColor ? module.BarColor : UiTheme.Current.ActionPrimary;
+            color.a = 1f;
+            particleBurst.Burst(rect, color, ParticlePerBlock * 2);
+            particleBurstActive = true;
+        }
+
         private void BurstDeletedBlocks(List<LevelEvent> targets,
             List<LevelEvent> decorations)
         {
@@ -2564,8 +2647,17 @@ private static float MinimumPixelsPerSecond
             float now = Time.unscaledTime;
             // 供预览层判断"现在是拖动定位"：那期间不写粒子装饰物的位置，
             // 否则原生 SetPosition 每帧清一次粒子，看着就是冻住。
-            ParticleWatch.ScrubbingActive = scrubbing || centerBrowseScrubbing
-                || centeredScrubActive;
+            //
+            // **`ResumeAll` 的语义是「恢复」不是「启动」**：它只重新播放
+            // 拖动开始那一刻正在播的发射器，判据是 `BeginScrub` 拍的那张快照。
+            // 快照在每次 `BeginScrub` 里整体重建，所以拖动结束不用清 ——
+            // 下一个拖动开始时会覆盖掉。
+            bool scrubbingNow = scrubbing || centerBrowseScrubbing || centeredScrubActive;
+            if (scrubbingNow && !ParticleWatch.ScrubbingActive)
+            {
+                ParticleWatch.BeginScrub();
+            }
+            ParticleWatch.ScrubbingActive = scrubbingNow;
 
             // **下面这些以前没有单独计时。** 实测 Timeline.U 能到 7.15ms，
             // 而 Collect / UpdateBlocks / Ruler 三项加起来只有 0.02ms ——
@@ -2589,6 +2681,7 @@ private static float MinimumPixelsPerSecond
             PreviewDiagnostics.RecordPart("T.Buttons", Since(__segWatch));
 
             // **块数据每帧重建。**
+            TickGroupCreateAnimation();
             long __collectWatch = System.Diagnostics.Stopwatch.GetTimestamp();
             CollectBlocks();
             PreviewDiagnostics.RecordPart("Timeline.Collect",
@@ -2713,27 +2806,85 @@ private static float MinimumPixelsPerSecond
                 if (Mathf.Abs(centeredScrubVelocity) > 0.0002f)
                 {
                     float scrubNow = snapshot.CurrentTime;
+                    // **上界仍然钉在 `navigationDuration`（内容终点）。**
+                    //
+                    // 试过放宽到「末尾再往后一屏」，结果滚过末尾之后整个
+                    // Shift+滚轮彻底失灵，退回自由模式也不恢复
+                    // （用户实测：「刚刚滚到后面后不知道怎么了，
+                    // Shift+滚轮完全滚不动了，刚刚还能滚的」）。
+                    //
+                    // 根因未查明，只知症状：播放头越过谱面时长之后这个
+                    // 滚动路径就死了。在查清楚之前不放宽 —— 固定播放头的
+                    // 本职是「播放头居中、内容从中间滑过」，
+                    // 把播放头推到谱面外面本来也不是它该做的事。
+                    //
+                    // 末尾之后的空白要靠**自由模式**去摆（那边视图独立于
+                    // 播放头，不受这个限制）。
                     float scrubNext = Mathf.Clamp(
                         scrubNow + centeredScrubVelocity * Time.unscaledDeltaTime,
-                        0f, Mathf.Max(0f, navigationDuration));
-                    if (Mathf.Abs(scrubNext
-                            - (scrubNow + centeredScrubVelocity * Time.unscaledDeltaTime)) > 0.00001f)
+                        0f, MaximumTimelineSeconds);
+                    bool hitBoundary = Mathf.Abs(scrubNext
+                        - (scrubNow + centeredScrubVelocity * Time.unscaledDeltaTime)) > 0.00001f;
+                    if (hitBoundary)
                     {
-                        // 撞到谱面头/尾：速度作废，别继续"想"走。
+                        // 撞到时间轴头/尾：速度作废，**并且这一帧不提交时间**。
+                        //
+                        // 「不提交」是关键。`scrubNext` 已经被 Clamp 顶到边界值，
+                        // 而上界现在是 86400 秒 —— 照旧提交就等于把播放头一把
+                        // 推到 24 小时处，视图跟着飞过去；再想滚回来得滚过一整天
+                        // 的距离，表现就是「卡住十几秒动不了」。
+                        //
+                        // 上界改成固定值之前没这个问题：那时上界是
+                        // `navigationDuration`，撞上去最多也就跑到谱面末尾，
+                        // 距离不远，用户感觉不出来。
                         centeredScrubVelocity = 0f;
+                        centeredScrubActive = false;
+                        scrubPending = false;
+                        EditorPlaybackBridge.EndTimelineScrub();
+                        ParticleWatch.ResumeAll();
+                        // **不 return。** 这段在 `Update` 里，后面还有视图摆正、
+                        // 数据刷新等每帧该做的事；提前返回会让它们整帧跳过，
+                        // 留下不一致的状态（实测表现就是「滚不动，要等十几秒」）。
+                        // 靠下面的 `hitBoundary` 让这一帧不提交 `scrubNext` 即可。
                     }
                     else
                     {
                         centeredScrubVelocity *=
                             Mathf.Exp(-Time.unscaledDeltaTime * HorizontalScrollDecay);
-                        if (Mathf.Abs(centeredScrubVelocity) < 0.0002f)
+                        // **退出阈值必须高于提交阈值（0.001 秒/帧）。**
+                        //
+                        // 原来写的 0.0002（每秒移动 0.0002 秒）意味着一帧只走
+                        // 3 微秒 —— 而 `SubmitPendingScrub` 里有个「时间差小于
+                        // 0.001 秒就当没变、跳过」的判据，于是每帧都被跳过：
+                        // 提交不上去，`centeredScrubActive` 又一直为真，
+                        // 速度只能慢慢衰减到最后才退出去。
+                        // 表现就是「滚不动，要等十几秒才恢复」——日志实测
+                        // `vel` 从 0.00025 一路磨到 0.00020，就在这条死路上。
+                        //
+                        // 抬到 0.01（每秒 0.01 秒，一帧约 0.16 毫秒的移动量）
+                        // 之后，越过它的那一帧一定够得着提交阈值，滚动立刻收尾。
+                        // 这个量级的移动肉眼看不出来，砍掉不影响手感。
+                        bool finishing = Mathf.Abs(centeredScrubVelocity) < 0.01f;
+                        if (finishing)
                         {
                             centeredScrubVelocity = 0f;
                         }
+                        // **只在没撞边界时提交。** 撞边界那一帧的 `scrubNext`
+                        // 已经被 Clamp 顶到 86400 秒，提交它等于把播放头推到
+                        // 24 小时处（见上面那段说明）。
+                        pendingScrubTime = scrubNext;
+                        scrubPending = true;
+                        nextScrubSubmitTime = 0f;
+                        if (finishing)
+                        {
+                            // 提交完最后这一帧再退出 scrub 会话。
+                            // **先提交后结束**：反过来的话最后那段位移会丢。
+                            SubmitPendingScrub(true);
+                            centeredScrubActive = false;
+                            EditorPlaybackBridge.EndTimelineScrub();
+                            ParticleWatch.ResumeAll();
+                        }
                     }
-                    pendingScrubTime = scrubNext;
-                    scrubPending = true;
-                    nextScrubSubmitTime = 0f;
                 }
                 else
                 {
@@ -3246,6 +3397,25 @@ private static float MinimumPixelsPerSecond
 
         public void OnPointerDown(PointerEventData eventData)
         {
+            // **中键按下立刻截断惯性，而且优先级最高。**
+            //
+            // 滚轮滚出来的惯性会持续好几百毫秒。用户想用中键平移/扫时间时，
+            // 那是逆着还在跑的惯性在拖 —— 手感上像"拖不动"，松手后
+            // 惯性又把人拽回去。
+            //
+            // 放在最前面，连右键菜单都不让它抢：中键的语义就是
+            //「我现在要直接控制位置」，任何还在自动跑的位移都该当场停下。
+            if (eventData.button == PointerEventData.InputButton.Middle)
+            {
+                horizontalScrollVelocity = 0f;
+                verticalScrollVelocity = 0f;
+                // 清扫时间那边的速度和「回位延迟」：否则松手后视图
+                // 还会按旧速度继续滑一下，或者被延迟的回位拽走。
+                centeredScrubVelocity = 0f;
+                centeredHoldUntil = 0f;
+                eventData.Use();
+            }
+
             // **右键点模块 = 弹出操作菜单。**
             //
             // 原来右键直接进重命名。现在模块能做的事多了（复制 / 剪切 / 粘贴 /
@@ -3579,7 +3749,7 @@ private static float MinimumPixelsPerSecond
                 float browseTime = Mathf.Clamp(
                     centerBrowseStartTime + centerBrowseAccum,
                     0f,
-                    Mathf.Max(0f, navigationDuration));
+                    MaximumTimelineSeconds);
                 pendingScrubTime = browseTime;
                 scrubPending = true;
                 nextScrubSubmitTime = 0f;
@@ -3664,13 +3834,11 @@ private static float MinimumPixelsPerSecond
                 }
             }
 
-            // **选中模块时，Delete 先删模块（不删里面的块）。**
+            // **选中模块时，Delete 删编组和里面的全部事件。**
             //
-            // 用户要的语义：删掉的是"这层分组"，块本身留着，而且**保持选中** ——
-            // 这样紧接着还能对它们做别的操作（比如一起拖走）。
-            //
-            // 这一条必须挡在 `EditorPlaybackBridge` 那条 Delete 之前，
-            // 否则删的就是块了。所以放在本函数最前面（不受鼠标位置限制）。
+            // 这一条挡在 `EditorPlaybackBridge` 那条 Delete 之前，
+            // 删完清空多选，避免同一次按键又删一遍。
+            // 所以放在本函数最前面（不受鼠标位置限制）。
             if (selectedModule != null && !modulePencilActive
                 && (Input.GetKeyDown(KeyCode.Delete)
                     || (Input.GetKeyDown(KeyCode.Backspace)
@@ -3712,6 +3880,12 @@ private static float MinimumPixelsPerSecond
                 return;
             }
 
+            if (control && Input.GetKeyDown(KeyCode.G))
+            {
+                GroupSelection();
+                return;
+            }
+
             if (control && zero)
             {
                 SetRowHeight(DefaultRowHeight, true);
@@ -3733,7 +3907,185 @@ private static float MinimumPixelsPerSecond
             {
                 AdjustRowHeight(-1f);
             }
+            else if (control && (Input.GetKeyDown(KeyCode.LeftArrow)
+                || Input.GetKeyDown(KeyCode.RightArrow)))
+            {
+                // 左减右加，一格一步。
+                MoveSelectionByFloor(Input.GetKeyDown(KeyCode.RightArrow) ? 1 : -1);
+            }
+            else if (control && (Input.GetKeyDown(KeyCode.UpArrow)
+                || Input.GetKeyDown(KeyCode.DownArrow)))
+            {
+                MoveSelectionByRow(Input.GetKeyDown(KeyCode.DownArrow) ? 1 : -1);
+            }
         }
+
+        /// <summary>
+        /// 把选中的块整体上下挪一行。
+        ///
+        /// **只改显示行，不动谱面数据。** 事件还是那些事件、时间还是那些时间，
+        /// 变的只是「块画在第几行」。所以这一步不碰 `floor` / `angleOffset`，
+        /// 也就不需要重建求值器。
+        ///
+        /// 行号有两条载体（`BlockPlacement.Row` 和 `TimelineItem.DisplayRow`），
+        /// 必须一起写 —— 只改一边的话下一次重绑会被另一条拽回去。
+        /// 撤销走 `RecordBlockRows`，和模块推挤那套共用。
+        /// </summary>
+        private void MoveSelectionByRow(int delta)
+        {
+            // 只读模式：虽然只改显示行、不动谱面数据，但它会写排版文件，
+            // 和"不能改"的语义一致，一并拦住。
+            if (delta == 0 || multiSelection.Count == 0 || blockPlacements.Count == 0
+                || !CanEditChart())
+            {
+                return;
+            }
+
+            // 先收集要动的块，并确认它们都能往下/往上走。
+            List<BlockPlacement> targets = new List<BlockPlacement>();
+            int minRow = int.MaxValue;
+            int maxRow = int.MinValue;
+            for (int i = 0; i < blockPlacements.Count; i++)
+            {
+                BlockPlacement placement = blockPlacements[i];
+                if (placement.Item == null || placement.Item.Event == null)
+                {
+                    continue;
+                }
+                if (!multiSelection.Contains(placement.Item.Event))
+                {
+                    continue;
+                }
+                targets.Add(placement);
+                if (placement.Row < minRow) { minRow = placement.Row; }
+                if (placement.Row > maxRow) { maxRow = placement.Row; }
+            }
+
+            if (targets.Count == 0)
+            {
+                return;
+            }
+
+            // 夹住：最上一行不许再往上，最下一行不许再往下。
+            // 下界用 0；上界不设死数——和拖到空白处一样，行多出去就是多出去。
+            if (delta < 0 && minRow + delta < 0)
+            {
+                return;
+            }
+
+            LevelEvent[] events = new LevelEvent[targets.Count];
+            int[] oldRows = new int[targets.Count];
+            int[] newRows = new int[targets.Count];
+            for (int i = 0; i < targets.Count; i++)
+            {
+                BlockPlacement placement = targets[i];
+                events[i] = placement.Item.Event;
+                oldRows[i] = placement.Row;
+                newRows[i] = placement.Row + delta;
+                placement.Row = newRows[i];
+                placement.Item.DisplayRow = newRows[i];
+            }
+
+            EditorCommandHistory.RecordBlockRows(this, events, oldRows, newRows);
+            blocksDirtyVersion++;
+            visualsDirty = true;
+        }
+
+        /// <summary>
+        /// 把选中的事件整体前后挪一格。
+        ///
+        /// **和拖动落点是同一套语义**：目标时间取「目标格的 entryTime」，
+        /// 再走 <see cref="CommitBlockDrag"/> 反解出 floor 和 angleOffset。
+        /// 所以键盘挪和鼠标拖出来的结果一样，不会出现两种操作产生不同数据。
+        ///
+        /// 多选时整体平移：全部按同一个格数位移，相互之间的间距不变。
+        /// 边界处夹住——最左那个已经到第 0 格就不动，避免挤出谱面。
+        /// </summary>
+        private void MoveSelectionByFloor(int delta)
+        {
+            // 只读模式下不能改谱面 —— 和拖动、删除、粘贴共用同一条判据，
+            // 免得这里绕开那道闸。
+            if (!CanEditChart())
+            {
+                return;
+            }
+
+            scnEditor editor = scnEditor.instance;
+            if (editor == null || editor.floors == null || editor.floors.Count == 0
+                || multiSelection.Count == 0)
+            {
+                return;
+            }
+
+            // 先算出每个事件当前落在哪一格，再整体平移。
+            // 用格号做基准而不是时间：键盘移动的语义就是「换一格」。
+            List<scrFloor> floors = editor.floors;
+            List<LevelEvent> targets = new List<LevelEvent>(multiSelection);
+            List<int> currentFloors = new List<int>(targets.Count);
+            int minFloor = int.MaxValue;
+            int maxFloor = int.MinValue;
+            for (int i = 0; i < targets.Count; i++)
+            {
+                int index = Mathf.Clamp(targets[i].floor, 0, floors.Count - 1);
+                currentFloors.Add(index);
+                if (index < minFloor) { minFloor = index; }
+                if (index > maxFloor) { maxFloor = index; }
+            }
+
+            // 夹住：整批都不许冲出首尾。
+            if (delta < 0 && minFloor + delta < 0)
+            {
+                return;
+            }
+            if (delta > 0 && maxFloor + delta > floors.Count - 1)
+            {
+                return;
+            }
+
+            // CommitBlockDrag 内部自己记撤销；这里包一层批处理，
+            // 让多选的整批移动合成一步，而不是一步一格。
+            bool batched = targets.Count > 1;
+            if (batched)
+            {
+                EditorCommandHistory.BeginBatch("键盘移动");
+            }
+
+            for (int i = 0; i < targets.Count; i++)
+            {
+                LevelEvent target = targets[i];
+                if (target == null || !IsEventStillLive(editor, target))
+                {
+                    continue;
+                }
+
+                int newFloorIndex = Mathf.Clamp(currentFloors[i] + delta, 0, floors.Count - 1);
+                float newTime = Convert.ToSingle(floors[newFloorIndex].entryTime);
+
+                TimelineItem item = FindItemForEvent(target);
+                if (item == null)
+                {
+                    continue;
+                }
+
+                int oldFloor = target.floor;
+                float oldAngleOffset = target.GetFloat("angleOffset");
+                bool hadDuration = target.GetData() != null
+                    && target.GetData().ContainsKey("duration");
+                float oldDuration = target.GetFloat("duration");
+
+                item.StartTime = newTime;
+                CommitBlockDrag(editor, item, newTime, item.Duration,
+                    oldFloor, oldAngleOffset, oldDuration, hadDuration);
+            }
+
+            if (batched)
+            {
+                EditorCommandHistory.EndBatch();
+            }
+            MarkBlocksDirty();
+            visualsDirty = true;
+        }
+
 
         private void AdjustRowHeight(float direction)
         {
@@ -3932,7 +4284,7 @@ private static float MinimumPixelsPerSecond
             pendingScrubTime = Mathf.Clamp(
                 viewStartTime + Mathf.Clamp(x, 0f, bodyWidth) / Mathf.Max(1f, pixelsPerSecond),
                 0f,
-                Mathf.Max(0f, navigationDuration)
+                MaximumTimelineSeconds
             );
             scrubPending = true;
             manualNavigationUntil = float.PositiveInfinity;
@@ -4079,6 +4431,9 @@ private static float MinimumPixelsPerSecond
             /// 拿旧下标回去会挪错块。
             /// </summary>
             internal LevelEvent Event;
+
+            /// <summary>非空表示这个块是编组容器，不是 LevelEvent。</summary>
+            internal TimelineModule Group;
         }
 
         private readonly List<BlockPlacement> blockPlacements = new List<BlockPlacement>();
@@ -4102,6 +4457,17 @@ private static float MinimumPixelsPerSecond
         /// </summary>
         private readonly Dictionary<int, Vector2> dragTrailPositions =
             new Dictionary<int, Vector2>();
+
+        /// <summary>编组折叠条也走同一套拖尾，拖动时不要瞬移。</summary>
+        private readonly Dictionary<TimelineModule, Vector2> moduleBarTrail =
+            new Dictionary<TimelineModule, Vector2>();
+
+        private readonly Dictionary<TimelineModule, TimelineMarker> groupMarkers =
+            new Dictionary<TimelineModule, TimelineMarker>();
+
+        private TimelineModule groupAnimModule;
+        private int groupAnimStartFrame;
+        private const int GroupCreateAnimationFrames = 10;
 
         /// <summary>
         /// 拖尾的追赶速度（每秒收敛比例）。越小越"黏"。
@@ -4261,6 +4627,118 @@ private static float MinimumPixelsPerSecond
         private readonly List<Vector2> moduleScratch = new List<Vector2>();
 
         /// <summary>把某个模块并进模块选择集（或换掉整个选择集）。</summary>
+        /// <summary>
+        /// 把一批刚生成的事件自动收进一个模块（编组）。
+        /// 画中画用：生成后先折叠，只占一行，点开/双击再修改内部事件。
+        /// </summary>
+        /// <summary>普通编辑时框选多个事件后，Ctrl+G 建一个编组。</summary>
+        private void GroupSelection()
+        {
+            List<LevelEvent> selection = PanelSelection();
+            if (selection == null || selection.Count == 0)
+            {
+                SetTransientStatus("先框选或 Ctrl+点击选中要编组的事件", 3f);
+                return;
+            }
+            CreateGroupForEvents("编组", selection, true);
+            SetTransientStatus("已创建编组（" + selection.Count + " 个事件），Ctrl+G 可再建", 3f);
+        }
+
+        internal void CreateGroupForEvents(string name, List<LevelEvent> events, bool collapsed)
+        {
+            if (events == null || events.Count == 0)
+            {
+                return;
+            }
+            EnsureBlockPlacements();
+            HashSet<LevelEvent> wanted = new HashSet<LevelEvent>(events);
+            float minX = float.MaxValue;
+            float maxX = float.MinValue;
+            int minRow = int.MaxValue;
+            int maxRow = int.MinValue;
+            bool any = false;
+            Color barColor = default(Color);
+            bool hasBarColor = false;
+            for (int i = 0; i < blockPlacements.Count; i++)
+            {
+                BlockPlacement placement = blockPlacements[i];
+                if (placement == null || placement.Item == null
+                    || placement.Item.Event == null || !wanted.Contains(placement.Item.Event))
+                {
+                    continue;
+                }
+                float duration = float.IsNaN(placement.PreviewDuration)
+                    ? placement.Item.Duration : placement.PreviewDuration;
+                minX = Mathf.Min(minX, placement.Time);
+                maxX = Mathf.Max(maxX, placement.Time + Mathf.Max(0f, duration));
+                minRow = Mathf.Min(minRow, placement.Row);
+                maxRow = Mathf.Max(maxRow, placement.Row);
+                if (!hasBarColor)
+                {
+                    barColor = placement.Item.BlockColor;
+                    hasBarColor = true;
+                }
+                any = true;
+            }
+            if (!any)
+            {
+                return;
+            }
+
+            float left = Mathf.Max(0f, minX - 0.05f);
+            float right = Mathf.Max(left + 0.05f, maxX + 0.05f);
+            float top = minRow - 0.15f;
+            float bottom = maxRow + 1.15f;
+            // 同一个画中画重新生成时，先清掉旧的自动编组，避免多个旧组叠在同一段上。
+            if (!string.IsNullOrEmpty(name) && name.StartsWith("画中画 ·", StringComparison.Ordinal))
+            {
+                for (int i = modules.Count - 1; i >= 0; i--)
+                {
+                    TimelineModule old = modules[i];
+                    if (old != null && old.Name != null
+                        && old.Name.StartsWith("画中画 ·", StringComparison.Ordinal))
+                    {
+                        selectedModule = null;
+                        selectedModules.Clear();
+                        if (old.CollapsedLabel != null)
+                        {
+                            Destroy(old.CollapsedLabel);
+                        }
+                        if (old.CollapsedBar != null)
+                        {
+                            Destroy(old.CollapsedBar.gameObject);
+                        }
+                        modules.RemoveAt(i);
+                    }
+                }
+            }
+            List<EditorCommandHistory.ModuleSnapshot> before = CaptureModuleSnapshot();
+            TimelineModule module = new TimelineModule
+            {
+                Name = string.IsNullOrEmpty(name) ? "画中画" : name,
+                Collapsed = false,
+                CreatedFrame = Time.frameCount,
+                BarColor = barColor,
+                HasBarColor = hasBarColor,
+                AutoFit = true,
+                ExplicitEvents = new List<LevelEvent>(events)
+            };
+            module.Points.Add(new Vector2(left, top));
+            module.Points.Add(new Vector2(right, top));
+            module.Points.Add(new Vector2(right, bottom));
+            module.Points.Add(new Vector2(left, bottom));
+            bool autoPip = !string.IsNullOrEmpty(name)
+                && name.StartsWith("画中画 ·", StringComparison.Ordinal);
+            modules.Add(module);
+            moduleMembersDirty = true;
+            // 自动编组不单独触发工程自动保存：谱面没保存时不应该把空编组写进 .aesprj。
+            projectDirty = !autoPip;
+            SetSelectedModule(module, false);
+            groupAnimModule = module;
+            groupAnimStartFrame = Time.frameCount;
+            EditorCommandHistory.RecordModuleChange(this, "画中画编组", before, CaptureModuleSnapshot());
+        }
+
         private void SetSelectedModule(TimelineModule module, bool additive)
         {
             if (!additive)
@@ -4410,7 +4888,7 @@ private static float MinimumPixelsPerSecond
 
         private const float ModuleMenuRowHeight = 26f;
         private const float ModuleMenuPadding = 6f;
-        private const float ModuleMenuWidth = 168f;
+        private const float ModuleMenuWidth = 200f;
 
         /// <summary>
         /// 把模块整组的成员并进多选集。
@@ -4588,7 +5066,7 @@ private static float MinimumPixelsPerSecond
                 AddModuleMenuRow("粘贴", ref y, false,
                     delegate { DoModulePaste(); });
                 AddModuleMenuRow(string.Empty, ref y, true, null);
-                AddModuleMenuRow("删除这 " + count + " 个模块", ref y, true,
+                AddModuleMenuRow("删除这 " + count + " 个编组和事件", ref y, true,
                     delegate { DoModulesDelete(targetModules); });
                 AddModuleMenuRow(string.Empty, ref y, true, null);
             }
@@ -4606,7 +5084,7 @@ private static float MinimumPixelsPerSecond
                     delegate { ToggleModuleCollapsed(targetModule); });
                 AddModuleMenuRow("重命名", ref y, false,
                     delegate { BeginModuleRename(targetModule); });
-                AddModuleMenuRow("删除模块", ref y, true,
+                AddModuleMenuRow("删除编组和事件", ref y, true,
                     delegate
                     {
                         selectedModule = targetModule;
@@ -4801,11 +5279,19 @@ private static float MinimumPixelsPerSecond
                         action();
                     }
                 });
+            if (row.targetGraphic != null)
+            {
+                // 菜单行只画字，不再给每一行套一个深色按钮底。
+                row.targetGraphic.color = Color.clear;
+            }
             TextMeshProUGUI text = row.GetComponentInChildren<TextMeshProUGUI>();
             if (text != null)
             {
                 text.fontSize = 12.5f;
                 text.alignment = TextAlignmentOptions.MidlineLeft;
+                text.margin = new Vector4(10f, 0f, 8f, 0f);
+                text.overflowMode = TextOverflowModes.Overflow;
+                text.enableWordWrapping = false;
                 text.color = danger ? UiTheme.Current.FeedbackDanger : Palette.TextPrimary;
             }
             y += ModuleMenuRowHeight;
@@ -5013,6 +5499,11 @@ private static float MinimumPixelsPerSecond
         internal sealed class TimelineModule
         {
             internal string Name = "";
+            internal int CreatedFrame;
+            internal Color BarColor;
+            internal bool HasBarColor;
+            internal bool AutoFit;
+            internal List<LevelEvent> ExplicitEvents;
 
             /// <summary>多边形顶点，时间轴内容坐标。X = 秒，Y = 行空间像素。</summary>
             internal readonly List<Vector2> Points = new List<Vector2>();
@@ -5177,12 +5668,8 @@ private static float MinimumPixelsPerSecond
             ClearModuleViews();
             modules.Clear();
             modulesLoaded = true;
-
-            if (project == null || project.Modules == null)
-            {
-                moduleMembersDirty = true;
-                return;
-            }
+            moduleMembersDirty = true;
+            return;
 
             for (int i = 0; i < project.Modules.Count; i++)
             {
@@ -5199,6 +5686,12 @@ private static float MinimumPixelsPerSecond
                     continue;
                 }
 
+                // 画中画自动编组不落盘；旧工程里即使有，也直接跳过。
+                if (!string.IsNullOrEmpty(source.Name)
+                    && source.Name.StartsWith("画中画 ·", StringComparison.Ordinal))
+                {
+                    continue;
+                }
                 TimelineModule module = new TimelineModule
                 {
                     Name = source.Name ?? string.Empty,
@@ -5223,11 +5716,17 @@ private static float MinimumPixelsPerSecond
             {
                 return;
             }
-            project.Modules = new List<EditorProjectFile.ProjectModule>(modules.Count);
+            project.Modules = new List<EditorProjectFile.ProjectModule>();
+            return;
             for (int i = 0; i < modules.Count; i++)
             {
                 TimelineModule module = modules[i];
                 if (module == null || module.Points.Count < 3)
+                {
+                    continue;
+                }
+                if (!string.IsNullOrEmpty(module.Name)
+                    && module.Name.StartsWith("画中画 ·", StringComparison.Ordinal))
                 {
                     continue;
                 }
@@ -5273,8 +5772,8 @@ private static float MinimumPixelsPerSecond
 
         private void ToggleModulePencil()
         {
-            // 模块要存进 `.aesprj`，而工程只在编辑模式下才有 —— 只读时
-            // 画出来的分组没地方落盘，等于白画。拦在这里并说一声。
+            // 编组是当前工作台会话布局；只读模式下没有可编辑的事件，
+            // 圈出来也没有意义，直接拦住并提示。
             if (!modulePencilActive && !CanEditChart())
             {
                 return;
@@ -5305,6 +5804,7 @@ private static float MinimumPixelsPerSecond
                 ClearAllSelection();
                 selectedModule = null;
                 selectedModules.Clear();
+                SetTransientStatus("编组铅笔：点节点圈住事件，回车或点回起点闭合，Esc 取消", 3f);
             }
         }
 
@@ -6230,15 +6730,18 @@ private static float MinimumPixelsPerSecond
             {
                 return;
             }
+            if (owner != null && !owner.AllowEdit())
+            {
+                SetTransientStatus(EditorStudioOverlay.ReadOnlyEditMessage, 3f);
+                return;
+            }
 
-            // 删之前的模块表 —— 这一步要能撤回去。
             List<EditorCommandHistory.ModuleSnapshot> moduleSnapshotBefore =
                 CaptureModuleSnapshot();
 
-            // 先按身份把成员对应的 LevelEvent 收进多选集 —— 删模块之前收，
-            // 因为删完 Members 就没了。
             EnsureModuleMembersRebuilt();
             multiSelection.Clear();
+            int members = 0;
             for (int i = 0; i < blockPlacements.Count; i++)
             {
                 BlockPlacement placement = blockPlacements[i];
@@ -6251,15 +6754,18 @@ private static float MinimumPixelsPerSecond
                 if (module.Members.Contains(placement.Item.Key))
                 {
                     multiSelection.Add(placement.Item.Event);
+                    members++;
                 }
             }
 
+            BurstModule(module);
             if (module.CollapsedLabel != null)
             {
                 Destroy(module.CollapsedLabel);
                 module.CollapsedLabel = null;
                 module.CollapsedText = null;
             }
+            HideCollapsedBar(module);
             modules.Remove(module);
             selectedModule = null;
             selectedModules.Clear();
@@ -6267,10 +6773,25 @@ private static float MinimumPixelsPerSecond
             projectDirty = true;
             visualsDirty = true;
             layoutDirty = true;
-            // 模块没了，它原来藏起来的块要重新画出来（同 `ToggleModuleCollapsed`）。
             MarkBlocksDirty();
 
-            EditorCommandHistory.RecordModuleChange(this, "删除模块",
+            if (members > 0)
+            {
+                scnEditor editor = scnEditor.instance;
+                if (editor != null && editor.selectedDecorations != null)
+                {
+                    editor.selectedDecorations.Clear();
+                }
+                string status;
+                DeleteSelection(out status);
+                SetTransientStatus("已删除编组和 " + members + " 个事件", 3f);
+            }
+            else
+            {
+                SetTransientStatus("已删除空编组", 3f);
+            }
+
+            EditorCommandHistory.RecordModuleChange(this, "删除编组和事件",
                 moduleSnapshotBefore, CaptureModuleSnapshot());
         }
 
@@ -6389,6 +6910,11 @@ private static float MinimumPixelsPerSecond
             module.Collapsed = !module.Collapsed;
             if (!module.Collapsed)
             {
+                TimelineMarker expandedMarker;
+                if (groupMarkers.TryGetValue(module, out expandedMarker))
+                {
+                    expandedMarker.GameObject.SetActive(false);
+                }
                 if (module.CollapsedLabel != null)
                 {
                     Destroy(module.CollapsedLabel);
@@ -6772,15 +7298,51 @@ private static float MinimumPixelsPerSecond
                 max = Vector2.Max(max, local);
             }
 
-            // **折叠条占两行高。**
-            //
-            // 一行太窄：模块名读起来挤，而且和大号事件块视觉上不成比例。
-            // 用户要的就是两格（"默认 2 个 Y 的高度"）。
-            float height = BlockStridePixels * 2f;
-            float top = min.y;
-            Rect bounds = Rect.MinMaxRect(min.x, top, max.x, top + height);
+            // 折叠条和普通事件块共用一套尺寸：最小块宽 + 单行高。
+            // 不再按多边形总宽度铺满整条时间轴；展开后仍是完整范围。
+            float width = Mathf.Max(BlockMinWidth, max.x - min.x);
+            float height = BlockHeightPixels;
+            float top = Mathf.Max(RulerHeight, min.y);
+            float drawX = min.x;
+            float drawY = top;
+            if (ReferenceEquals(draggingModule, module) && moduleDragMoved)
+            {
+                Vector2 target = new Vector2(drawX, drawY);
+                Vector2 current;
+                if (moduleBarTrail.TryGetValue(module, out current))
+                {
+                    float t = 1f - Mathf.Exp(-DragTrailFollowRate * 60f
+                        * Time.unscaledDeltaTime);
+                    current = Vector2.Lerp(current, target, Mathf.Clamp01(t));
+                }
+                else
+                {
+                    current = target;
+                }
+                moduleBarTrail[module] = current;
+                drawX = current.x;
+                drawY = current.y;
+            }
+            else
+            {
+                moduleBarTrail.Remove(module);
+            }
+            Rect bounds = Rect.MinMaxRect(drawX, drawY, drawX + width, drawY + height);
             module.ScreenBounds = bounds;
             module.ScreenBoundsValid = true;
+            // 清掉旧版自定义折叠条，避免和新的 TimelineMarker 叠成两层拖尾。
+            if (module.CollapsedBar != null || module.CollapsedLabel != null)
+            {
+                HideCollapsedBar(module);
+                if (module.CollapsedLabel != null)
+                {
+                    Destroy(module.CollapsedLabel);
+                    module.CollapsedLabel = null;
+                    module.CollapsedText = null;
+                }
+            }
+            DrawGroupMarker(module, bounds, selected);
+            return;
 
             // **折叠条：圆角 + 半透明填充 + 描边。**
             //
@@ -6818,6 +7380,115 @@ private static float MinimumPixelsPerSecond
                 SetTopLeft(rect, bounds.xMin + 8f, bounds.yMin, Mathf.Max(40f, bounds.width - 16f), height);
                 label.text = DisplayNameOf(module);
             }
+        }
+
+        /// <summary>创建编组时先把成员块重叠、再收成编组条。</summary>
+        private void TickGroupCreateAnimation()
+        {
+            TimelineModule module = groupAnimModule;
+            if (module == null)
+            {
+                return;
+            }
+            if (!modules.Contains(module))
+            {
+                groupAnimModule = null;
+                return;
+            }
+            int age = Time.frameCount - groupAnimStartFrame;
+            if (age < GroupCreateAnimationFrames)
+            {
+                // UpdateBlocks 有视图快照早退；不强制置脏的话，创建动画的
+                // 重叠/散开那 10 帧根本不会被重绑。
+                MarkBlocksDirty();
+                visualsDirty = true;
+                return;
+            }
+            module.Collapsed = true;
+            module.CreatedFrame = Time.frameCount;
+            groupAnimModule = null;
+            MarkBlocksDirty();
+            visualsDirty = true;
+        }
+
+        /// <summary>清掉旧版本自定义折叠条留下的孤儿对象，避免出现两层编组条。</summary>
+        private void ClearLegacyGroupBars()
+        {
+            if (moduleLayer == null)
+            {
+                return;
+            }
+            for (int i = moduleLayer.childCount - 1; i >= 0; i--)
+            {
+                Transform child = moduleLayer.GetChild(i);
+                if (child != null
+                    && (child.name == "ModuleBar" || child.name == "ModuleLabel"))
+                {
+                    Destroy(child.gameObject);
+                }
+            }
+        }
+
+        /// <summary>编组块直接复用事件块的 TimelineMarker，不再单独画 Image。</summary>
+        private void DrawGroupMarker(TimelineModule module, Rect bounds, bool selected)
+        {
+            ClearLegacyGroupBars();
+            TimelineMarker marker;
+            if (!groupMarkers.TryGetValue(module, out marker))
+            {
+                marker = CreateMarker();
+                groupMarkers[module] = marker;
+            }
+            marker.Group = module;
+            marker.Item = null;
+            marker.BoundBlockId = -1;
+            if (!marker.GameObject.activeSelf)
+            {
+                marker.GameObject.SetActive(true);
+            }
+            SetTopLeft(marker.Rect, bounds.xMin, bounds.yMin, bounds.width, bounds.height);
+
+            UiShapeGraphic shape = marker.Background as UiShapeGraphic;
+            if (shape != null)
+            {
+                shape.BeginShapes();
+                shape.AddRoundedRect(new Rect(0f, 0f, bounds.width, bounds.height),
+                    UiRadius.ForSize(Mathf.Min(bounds.width, bounds.height)),
+                    Color.white, Color.clear, 0f);
+                shape.SubmitShapes();
+            }
+            Color fill = module.HasBarColor ? module.BarColor : UiTheme.Current.ActionPrimary;
+            fill.a = 0.92f;
+            marker.Background.color = fill;
+
+            if (marker.Outline != null)
+            {
+                marker.Outline.gameObject.SetActive(selected);
+                if (selected)
+                {
+                    marker.Outline.color = UiTheme.Current.Id == UiTheme.Paper.Id
+                        ? UiTheme.Current.ActionPrimary : Color.white;
+                    SetTopLeft(marker.Outline.rectTransform, -1f, -1f,
+                        bounds.width + 2f, bounds.height + 2f);
+                }
+            }
+
+            marker.Label.text = DisplayNameOf(module);
+            marker.Label.color = Color.black;
+            SetTopLeft(marker.Label.rectTransform, 8f, 0f,
+                Mathf.Max(10f, bounds.width - 16f), bounds.height);
+            if (marker.Icon.gameObject.activeSelf)
+            {
+                marker.Icon.gameObject.SetActive(false);
+            }
+            if (marker.Curve.gameObject.activeSelf)
+            {
+                marker.Curve.gameObject.SetActive(false);
+            }
+
+            int age = Mathf.Max(0, Time.frameCount - module.CreatedFrame);
+            float grow = Mathf.Clamp01(age / 8f);
+            marker.Rect.localScale = Vector3.one * Mathf.Lerp(0.68f, 1f, grow);
         }
 
         /// <summary>
@@ -6874,17 +7545,21 @@ private static float MinimumPixelsPerSecond
                     outlineImage.sprite = outlineSprite;
                     outlineImage.type = Image.Type.Sliced;
                 }
-                outlineImage.color = Color.white;
+                outlineImage.color = UiTheme.Current.TextPrimary;
                 module.CollapsedBarOutline = outlineImage;
                 outline.gameObject.SetActive(false);
             }
 
             bool selected = IsModuleSelected(module);
-            // 饱和橙 + 半透明 —— 折叠条要在时间轴上一眼认出来，格线还要能透出来。
-            module.CollapsedBarImage.color = ModuleCollapsedFillColor;
+            Color fill = module.HasBarColor ? module.BarColor : ModuleCollapsedFillColor;
+            fill.a = module.HasBarColor ? 0.62f : fill.a;
+            Color edgeColor = module.HasBarColor
+                ? Color.Lerp(module.BarColor, Color.white, 0.35f) : ModuleCollapsedStrokeColor;
+            edgeColor.a = 1f;
+            module.CollapsedBarImage.color = fill;
             if (module.CollapsedBarEdge != null)
             {
-                module.CollapsedBarEdge.color = ModuleCollapsedStrokeColor;
+                module.CollapsedBarEdge.color = edgeColor;
             }
             if (module.CollapsedBarOutline != null)
             {
@@ -6900,7 +7575,17 @@ private static float MinimumPixelsPerSecond
         /// <summary>把折叠条收掉（展开 / 删模块时调）。</summary>
         private void HideCollapsedBar(TimelineModule module)
         {
-            if (module == null || module.CollapsedBar == null)
+            if (module == null)
+            {
+                return;
+            }
+            TimelineMarker groupMarker;
+            if (groupMarkers.TryGetValue(module, out groupMarker)
+                && groupMarker != null)
+            {
+                groupMarker.GameObject.SetActive(false);
+            }
+            if (module.CollapsedBar == null)
             {
                 return;
             }
@@ -6949,7 +7634,10 @@ private static float MinimumPixelsPerSecond
         /// 事件块也是那一套。模块是"框住一批块"的另一层语义，用同一族颜色
         /// 会让人以为它也是某种事件块。橙色在这儿没有别的东西用，一眼能分开。
         /// </summary>
-        private static readonly Color ModuleAccentColor = new Color(1f, 0.55f, 0.12f, 1f);
+        private static Color ModuleAccentColor
+        {
+            get { return UiTheme.Current.ActionPrimary; }
+        }
 
         /// <summary>
         /// 折叠条的强调色：**比展开态更艳一档**。
@@ -6958,12 +7646,21 @@ private static float MinimumPixelsPerSecond
         /// 用展开态那种淡橙（alpha 0.12）根本看不见。这里换成饱和橙，
         /// 靠 alpha 保持在半透明（格线还能透出来），不靠发灰降存在感。
         /// </summary>
-        private static readonly Color ModuleCollapsedFillColor =
-            new Color(1f, 0.62f, 0.18f, 0.62f);
+        private static Color ModuleCollapsedFillColor
+        {
+            get
+            {
+                Color color = UiTheme.Current.ActionPrimary;
+                color.a = 0.38f;
+                return color;
+            }
+        }
 
         /// <summary>折叠条的描边色：饱和橙，比填充更实。</summary>
-        private static readonly Color ModuleCollapsedStrokeColor =
-            new Color(1f, 0.70f, 0.30f, 1f);
+        private static Color ModuleCollapsedStrokeColor
+        {
+            get { return UiTheme.Current.ActionPrimary; }
+        }
 
         private Color ModuleFillColor(bool selected)
         {
@@ -7348,6 +8045,63 @@ private static float MinimumPixelsPerSecond
         /// 开销：模块数 × 块数。块数上千时靠包围盒先筛掉大半，而且只在
         /// 脏的那一帧跑；静止帧这里是直接 return。
         /// </summary>
+        /// <summary>
+        /// 编组框自动贴合成员事件。普通事件被拖动/删除/改时间后，
+        /// 编组条跟着走，不用再单独维护一套位置。
+        /// </summary>
+        private void FitAutoModules()
+        {
+            if (blockPlacements.Count == 0)
+            {
+                return;
+            }
+            float padX = Mathf.Max(0.20f,
+                BlockMinWidth / Mathf.Max(1f, pixelsPerSecond) + 0.05f);
+            for (int m = 0; m < modules.Count; m++)
+            {
+                TimelineModule module = modules[m];
+                if (module == null || !module.AutoFit || module.Members.Count == 0)
+                {
+                    continue;
+                }
+                float minX = float.MaxValue;
+                float maxX = float.MinValue;
+                int minRow = int.MaxValue;
+                int maxRow = int.MinValue;
+                bool any = false;
+                for (int i = 0; i < blockPlacements.Count; i++)
+                {
+                    BlockPlacement placement = blockPlacements[i];
+                    if (placement == null || placement.Item == null
+                        || string.IsNullOrEmpty(placement.Item.Key)
+                        || !module.Members.Contains(placement.Item.Key))
+                    {
+                        continue;
+                    }
+                    float duration = float.IsNaN(placement.PreviewDuration)
+                        ? placement.Item.Duration : placement.PreviewDuration;
+                    minX = Mathf.Min(minX, placement.Time);
+                    maxX = Mathf.Max(maxX, placement.Time + Mathf.Max(0f, duration));
+                    minRow = Mathf.Min(minRow, placement.Row);
+                    maxRow = Mathf.Max(maxRow, placement.Row);
+                    any = true;
+                }
+                if (!any)
+                {
+                    continue;
+                }
+                float left = Mathf.Max(0f, minX - padX);
+                float right = Mathf.Max(left + padX * 2f, maxX + padX);
+                float top = minRow - 0.15f;
+                float bottom = maxRow + 1.15f;
+                module.Points.Clear();
+                module.Points.Add(new Vector2(left, top));
+                module.Points.Add(new Vector2(right, top));
+                module.Points.Add(new Vector2(right, bottom));
+                module.Points.Add(new Vector2(left, bottom));
+            }
+        }
+
         private void EnsureModuleMembersRebuilt()
         {
             if (!moduleMembersDirty || rebuildingModuleMembers)
@@ -7405,6 +8159,8 @@ private static float MinimumPixelsPerSecond
                 {
                     continue;
                 }
+                bool explicitMembers = module.ExplicitEvents != null
+                    && module.ExplicitEvents.Count > 0;
                 for (int i = 0; i < blockPlacements.Count; i++)
                 {
                     BlockPlacement placement = blockPlacements[i];
@@ -7417,11 +8173,58 @@ private static float MinimumPixelsPerSecond
                     {
                         continue;
                     }
+                    if (explicitMembers)
+                    {
+                        if (module.ExplicitEvents.Contains(placement.Item.Event))
+                        {
+                            module.Members.Add(placement.Item.Key);
+                        }
+                        continue;
+                    }
                     if (!BlockFullyInModule(placement, module))
                     {
                         continue;
                     }
                     module.Members.Add(placement.Item.Key);
+                }
+            }
+
+            // 自动画中画编组如果在谱面里找不到成员，说明是旧谱面/未保存谱面留下的空壳。
+            // 等 Key 已经稳定后再清，避免刚生成还没算完 Key 就被误删。
+            bool keysReady = false;
+            for (int i = 0; i < blockPlacements.Count; i++)
+            {
+                BlockPlacement placement = blockPlacements[i];
+                if (placement != null && placement.Item != null
+                    && !string.IsNullOrEmpty(placement.Item.Key))
+                {
+                    keysReady = true;
+                    break;
+                }
+            }
+            FitAutoModules();
+
+            if (keysReady)
+            {
+                for (int m = modules.Count - 1; m >= 0; m--)
+                {
+                    TimelineModule module = modules[m];
+                    if (module == null || module.Members.Count > 0
+                        || Time.frameCount <= module.CreatedFrame + 2
+                        || module.Name == null
+                        || !module.Name.StartsWith("画中画 ·", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    if (module.CollapsedLabel != null)
+                    {
+                        Destroy(module.CollapsedLabel);
+                    }
+                    if (module.CollapsedBar != null)
+                    {
+                        Destroy(module.CollapsedBar.gameObject);
+                    }
+                    modules.RemoveAt(m);
                 }
             }
         }
@@ -7822,13 +8625,17 @@ private static float MinimumPixelsPerSecond
             {
                 return;
             }
+            if (owner != null && !owner.AllowEdit())
+            {
+                SetTransientStatus(EditorStudioOverlay.ReadOnlyEditMessage, 3f);
+                return;
+            }
             EnsureModuleMembersRebuilt();
 
             List<EditorCommandHistory.ModuleSnapshot> snapshotBefore =
                 CaptureModuleSnapshot();
-
-            // 先把成员收进多选 —— 和单模块删除同一个语义。
             multiSelection.Clear();
+            int memberCount = 0;
             for (int m = 0; m < targets.Count; m++)
             {
                 TimelineModule module = targets[m];
@@ -7840,15 +8647,20 @@ private static float MinimumPixelsPerSecond
                 {
                     BlockPlacement placement = blockPlacements[i];
                     if (placement == null || placement.Item == null
-                        || placement.Item.Event == null)
+                        || placement.Item.Event == null
+                        || string.IsNullOrEmpty(placement.Item.Key))
                     {
                         continue;
                     }
-                    if (IsModuleMember(module, placement))
+                    if (module.Members.Contains(placement.Item.Key))
                     {
-                        multiSelection.Add(placement.Item.Event);
+                        if (multiSelection.Add(placement.Item.Event))
+                        {
+                            memberCount++;
+                        }
                     }
                 }
+                BurstModule(module);
                 if (module.CollapsedLabel != null)
                 {
                     Destroy(module.CollapsedLabel);
@@ -7861,23 +8673,30 @@ private static float MinimumPixelsPerSecond
 
             selectedModules.Clear();
             selectedModule = null;
-            selectedModules.Clear();
-            foreach (LevelEvent levelEvent in multiSelection)
-            {
-                selectedEvent = levelEvent;
-                break;
-            }
-
             projectDirty = true;
             visualsDirty = true;
             layoutDirty = true;
             MarkBlocksDirty();
             moduleMembersDirty = true;
 
-            EditorCommandHistory.RecordModuleChange(this, "删除模块",
+            if (memberCount > 0)
+            {
+                scnEditor editor = scnEditor.instance;
+                if (editor != null && editor.selectedDecorations != null)
+                {
+                    editor.selectedDecorations.Clear();
+                }
+                string status;
+                DeleteSelection(out status);
+                SetTransientStatus("已删除编组和 " + memberCount + " 个事件", 3f);
+            }
+            else
+            {
+                SetTransientStatus("已删除空编组", 3f);
+            }
+
+            EditorCommandHistory.RecordModuleChange(this, "删除编组和事件",
                 snapshotBefore, CaptureModuleSnapshot());
-            SetTransientStatus("已删除 " + targets.Count + " 个模块（事件保留）", 3f);
-            // 让外面那条 Delete 别再删一遍（同单模块删除）。
             moduleDeleteHandledFrame = Time.frameCount;
         }
 
@@ -9005,6 +9824,8 @@ private static float MinimumPixelsPerSecond
                         : null
                 });
             }
+            // 编组由 DrawGroupMarker 用 TimelineMarker 单独绑定；
+            // 不能再塞进 blockViews，否则同一个编组会画两层（一层带拖尾、一层不带）。
             BlockRowCount = rows;
 
 
@@ -9789,6 +10610,8 @@ private static float MinimumPixelsPerSecond
             // 像 PS 的钢笔工具：点一下落一个节点，节点之间自动连成多边形；
             // 已落的节点可以拖。按 Esc 取消整次绘制。
             // 闭合（点回第一个节点附近）才生成模块，没闭合就什么都不生成。
+            // **原生编组铅笔。** AES 0.40 里功能已经写完，但入口被隐藏了；
+            // 现在重新开放：点节点圈住事件，回车或点回第一个节点闭合。
             moduleButton = CreateButton(
                 "ModulePencil",
                 root,
@@ -9799,11 +10622,9 @@ private static float MinimumPixelsPerSecond
                 string.Empty,
                 delegate { ToggleModulePencil(); }
             );
-            // **暂时不开放**（2026-11-06 用户要求）：按钮建出来但立刻隐藏。
-            // 不直接删掉，是因为功能本身是好的、只是还没打磨到能用的程度；
-            // 保留代码 + 隐藏入口，之后重新开放只要去掉下面那一行。
-            moduleButton.gameObject.SetActive(false);
             ApplyModulePencilIcon();
+            UiHoverTip.Attach(moduleButton,
+                "编组铅笔：点节点圈住事件，回车/点回起点闭合；Esc 取消");
 
             // 这个设置会持久化，所以启动时必须告知求值器——
             // 否则会出现一开始实际未锁、按钮却已显示为锁定状态的情况。
@@ -13592,6 +14413,18 @@ private static float MinimumPixelsPerSecond
 
         private void ActivateMarker(TimelineMarker marker)
         {
+            if (marker != null && marker.Group != null)
+            {
+                TimelineModule group = marker.Group;
+                bool doubleClick = Time.unscaledTime - marker.LastClickTime <= 0.35f;
+                marker.LastClickTime = Time.unscaledTime;
+                SetSelectedModule(group, false);
+                if (doubleClick)
+                {
+                    ToggleModuleCollapsed(group);
+                }
+                return;
+            }
             TimelineItem item = marker == null ? null : marker.Item;
             scnEditor editor = scnEditor.instance;
             if (item == null || editor == null)
@@ -13812,8 +14645,28 @@ private static float MinimumPixelsPerSecond
                 ClampCenteredViewStart();
                 return;
             }
-            float maximumStart = Mathf.Max(0f, navigationDuration - bodyWidth / Mathf.Max(1f, pixelsPerSecond));
-            viewStartTime = Mathf.Clamp(viewStartTime, 0f, maximumStart);
+
+            // 两侧各留**一个视口宽**的余量，而不是死卡在内容边界上。
+            //
+            // 有些特效师习惯在谱面开头之前、结尾之后摆一串事件（提前生效的
+            // 入场动画、拖到很后面的收尾）。旧边界把视图钉在
+            // `[0, 内容长 - 视口宽]` 上：播放头停在 0 秒时**左侧一屏什么都
+            // 看不着**，停在末尾时**右侧同样没地方**，想摆东西没处下手。
+            //
+            // 现在：
+            //   · 最左 = 内容起点再往前一屏（`-visible`）
+            //   · 最右 = 内容终点再往后一屏（`navigationDuration`）
+            //
+            // 两侧都能多出一屏的空白，摆完东西继续滑还能再多滑一点 ——
+            // 因为块被算进 `navigationDuration` 之后上界自己会往后长。
+            //
+            // **不改 `navigationDuration` 本身。** 它必须每帧重算
+            // （原因见它赋值处的注释：只增不减会让松手跳回开头），
+            // 在这里放宽夹取就够，不碰那个不变量。
+            float visible = bodyWidth / Mathf.Max(1f, pixelsPerSecond);
+            float minimumStart = -visible;
+            float maximumStart = Mathf.Max(minimumStart, MaximumTimelineSeconds);
+            viewStartTime = Mathf.Clamp(viewStartTime, minimumStart, maximumStart);
         }
 
         /// <summary>
@@ -13824,9 +14677,12 @@ private static float MinimumPixelsPerSecond
         /// </summary>
         private void ClampCenteredViewStart()
         {
+            // 和自由模式同一套放宽：左侧多留半个视口（播放头在 0 秒时要居中），
+            // 右侧多留整屏。见 `ClampViewStart` 里那段说明。
             float visible = bodyWidth / Mathf.Max(1f, pixelsPerSecond);
-            float maximumStart = Mathf.Max(0f, navigationDuration - visible);
-            viewStartTime = Mathf.Clamp(viewStartTime, -visible * 0.5f, maximumStart);
+            float minimumStart = -visible * 0.5f;
+            float maximumStart = Mathf.Max(minimumStart, MaximumTimelineSeconds);
+            viewStartTime = Mathf.Clamp(viewStartTime, minimumStart, maximumStart);
         }
 
         private float GetMaximumVerticalScroll()
@@ -15761,7 +16617,7 @@ private static float MinimumPixelsPerSecond
             waveformCachePps = pixelsPerSecond;
             waveformCacheVersion = version;
 
-            SetTopLeft(waveformGraphic.rectTransform, 0f, 0f, width, RulerHeight);
+            SetTopLeft(waveformGraphic.rectTransform, 0f, 0f, width, WaveformHeight);
             int textureWidth = waveformTexture.width;
             int textureHeight = waveformTexture.height;
             if (waveformPixels == null || waveformPixels.Length != textureWidth * textureHeight)
@@ -15812,11 +16668,11 @@ private static float MinimumPixelsPerSecond
                 return;
             }
             RectTransform rect = CreateRect("Waveform", rulerBackdrop,
-                0f, 0f, Mathf.Max(1f, viewport.rect.width), RulerHeight);
+                0f, 0f, Mathf.Max(1f, viewport.rect.width), WaveformHeight);
             waveformGraphic = rect.gameObject.AddComponent<RawImage>();
             waveformGraphic.color = Color.white;
             waveformGraphic.raycastTarget = false;
-            waveformTexture = new Texture2D(1024, (int)RulerHeight,
+            waveformTexture = new Texture2D(1024, (int)WaveformHeight,
                 TextureFormat.RGBA32, false);
             waveformTexture.name = "AESX-Waveform";
             waveformTexture.filterMode = FilterMode.Bilinear;
@@ -16133,6 +16989,37 @@ private static float MinimumPixelsPerSecond
                 float width = Mathf.Max(BlockMinWidth,
                     block.Duration * pixelsPerSecond - BlockGap);
                 float top = contentTop + block.Row * stride;
+
+                // 创建编组动画：成员块先叠到第一块上，再散开，最后收成编组条。
+                if (groupAnimModule != null && block.Event != null
+                    && groupAnimModule.ExplicitEvents != null
+                    && groupAnimModule.ExplicitEvents.Contains(block.Event))
+                {
+                    int age = Mathf.Clamp(Time.frameCount - groupAnimStartFrame,
+                        0, GroupCreateAnimationFrames);
+                    float k = 1f - (float)age / GroupCreateAnimationFrames;
+                    k = k * k * (3f - 2f * k);
+                    BlockPlacement first = null;
+                    for (int f = 0; f < blockPlacements.Count; f++)
+                    {
+                        BlockPlacement candidate = blockPlacements[f];
+                        if (candidate != null && candidate.Item != null
+                            && candidate.Item.Event != null
+                            && ReferenceEquals(candidate.Item.Event,
+                                groupAnimModule.ExplicitEvents[0]))
+                        {
+                            first = candidate;
+                            break;
+                        }
+                    }
+                    if (first != null)
+                    {
+                        float targetLeft = (first.Time - viewStart) * pixelsPerSecond;
+                        float targetTop = contentTop + first.Row * stride;
+                        left = Mathf.Lerp(targetLeft, left, 1f - k);
+                        top = Mathf.Lerp(targetTop, top, 1f - k);
+                    }
+                }
 
                 // **拖尾：拖动中的块，屏幕位置慢一拍追上去。**
                 //

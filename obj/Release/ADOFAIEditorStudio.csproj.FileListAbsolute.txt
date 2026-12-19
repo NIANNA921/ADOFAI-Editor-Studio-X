@@ -1,0 +1,9 @@
+E:\aesx\0.97.0\ADOFAIEditorStudioX\bin\Release\ADOFAIEditorStudio.dll
+E:\aesx\0.97.0\ADOFAIEditorStudioX\bin\Release\ADOFAIEditorStudio.pdb
+E:\aesx\0.97.0\ADOFAIEditorStudioX\obj\Release\ADOFAIEditorStudio.csproj.AssemblyReference.cache
+E:\aesx\0.97.0\ADOFAIEditorStudioX\obj\Release\ADOFAIEditorStudio.GeneratedMSBuildEditorConfig.editorconfig
+E:\aesx\0.97.0\ADOFAIEditorStudioX\obj\Release\ADOFAIEditorStudio.AssemblyInfoInputs.cache
+E:\aesx\0.97.0\ADOFAIEditorStudioX\obj\Release\ADOFAIEditorStudio.AssemblyInfo.cs
+E:\aesx\0.97.0\ADOFAIEditorStudioX\obj\Release\ADOFAIEditorStudio.csproj.CoreCompileInputs.cache
+E:\aesx\0.97.0\ADOFAIEditorStudioX\obj\Release\ADOFAIEditorStudio.dll
+E:\aesx\0.97.0\ADOFAIEditorStudioX\obj\Release\ADOFAIEditorStudio.pdb

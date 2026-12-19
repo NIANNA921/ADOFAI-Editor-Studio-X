@@ -4,6 +4,7 @@
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 $project = Join-Path $PSScriptRoot "ADOFAIEditorStudio.csproj"
 $infoPath = Join-Path $PSScriptRoot "Info.json"
 $managed = Join-Path $GameDir "A Dance of Fire and Ice_Data\Managed"
@@ -61,6 +62,35 @@ if ($projectVersion -ne $versionCore) {
     $projectVersion = $versionCore
 }
 
+
+# ── 0.95.0 波形需要的 UnityWebRequest 引用 ──────────────────────────
+# 补丁程序把这份脚本放进新版 AES 源码；新 AES 的 csproj 未必带
+# UnityWebRequestModule，编译前在这里补上，避免 TimelineWaveform.cs 失败。
+$refText = [IO.File]::ReadAllText($project)
+$webRefs = @(
+    @("UnityEngine.UnityWebRequestModule", "UnityEngine.UnityWebRequestModule.dll"),
+    @("UnityEngine.UnityWebRequestAudioModule", "UnityEngine.UnityWebRequestAudioModule.dll"),
+    @("UnityFileDialog", "UnityFileDialog.dll")
+)
+foreach ($entry in $webRefs) {
+    $name = $entry[0]
+    $dll = $entry[1]
+    if ($refText -notmatch [regex]::Escape('Include="' + $name + '"')) {
+        $block = "    <Reference Include=`"$name`">`r`n" +
+            "      <HintPath>`$(GameDir)\A Dance of Fire and Ice_Data\Managed\$dll</HintPath>`r`n" +
+            "      <Private>false</Private>`r`n" +
+            "    </Reference>`r`n"
+        $anchor = '<Reference Include="UnityEngine">'
+        if ($refText.Contains($anchor)) {
+            $refText = $refText.Replace($anchor, $block + $anchor)
+        } else {
+            $refText = $refText.Replace("</ItemGroup>", $block + "  </ItemGroup>")
+        }
+        Write-Host ("Injected reference: " + $name)
+    }
+}
+[IO.File]::WriteAllText($project, $refText, (New-Object System.Text.UTF8Encoding($true)))
+
 $required = @(
     "Assembly-CSharp.dll",
     "Assembly-CSharp-firstpass.dll",
@@ -68,6 +98,9 @@ $required = @(
     "RDTools.dll",
     "UnityEngine.dll",
     "UnityEngine.CoreModule.dll",
+    "UnityEngine.UnityWebRequestModule.dll",
+    "UnityEngine.UnityWebRequestAudioModule.dll",
+    "UnityFileDialog.dll",
     "UnityEngine.AudioModule.dll",
     "UnityEngine.TextRenderingModule.dll",
     "UnityEngine.SpriteMaskModule.dll",
@@ -112,6 +145,12 @@ if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
     exit 1
 }
 
+# 某些机器的 %TEMP% 对当前用户不可写，MSBuild 会直接 MSB1025。
+# 把本次构建的临时目录放到源码目录里，避免一键构建因系统临时目录权限失败。
+$buildTemp = Join-Path $PSScriptRoot ".build-temp"
+if (-not (Test-Path $buildTemp)) { New-Item -ItemType Directory -Force -Path $buildTemp | Out-Null }
+$env:TEMP = $buildTemp
+$env:TMP = $buildTemp
 Write-Host ("Building " + $displayName + " v" + $version) -ForegroundColor Cyan
 Write-Host ("Game folder: " + $GameDir)
 dotnet build $project -c Release "-p:GameDir=$GameDir"
@@ -136,7 +175,12 @@ if (-not $SkipPackage) {
     Copy-Item (Join-Path $PSScriptRoot "AesIcon.rgba") $out -Force
     Copy-Item (Join-Path $PSScriptRoot "LICENSE") $out -Force
     Copy-Item $builtDll $out -Force
+    $fontPng = Join-Path $PSScriptRoot "AesxFont.png"
     $font = Join-Path $PSScriptRoot "AesxFont.ttf"
+    if (-not (Test-Path $font) -and (Test-Path $fontPng))
+    {
+        Copy-Item $fontPng $font -Force
+    }
     if (Test-Path $font)
     {
         Copy-Item $font $out -Force
@@ -166,6 +210,32 @@ if (-not $SkipPackage) {
     if (Test-Path $zip) { Remove-Item $zip -Force }
     # 把文件夹本身压进去，解压到 Mods 下就是 Mods\ADOFAIEditorStudioX\...
     Compress-Archive -Path $out -DestinationPath $zip -Force
+
+    # dist 里同时产出源码与补丁包，源码包里的“自动构建.bat”一键就能拿全三件套。
+    $dist = Join-Path $PSScriptRoot "dist"
+    $sourceStageRoot = Join-Path $dist "_source"
+    $sourceStage = Join-Path $sourceStageRoot "ADOFAIEditorStudioX"
+    if (Test-Path $sourceStageRoot) { Remove-Item $sourceStageRoot -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $sourceStage | Out-Null
+    robocopy $PSScriptRoot $sourceStage /E /XD bin obj dist .git .vs .build-temp /NFL /NDL /NJH /NJS /NP | Out-Null
+    $sourceZip = Join-Path $dist ("AESX-" + $version + "-源码.zip")
+    if (Test-Path $sourceZip) { Remove-Item $sourceZip -Force }
+    Compress-Archive -Path $sourceStage -DestinationPath $sourceZip -Force
+    Remove-Item $sourceStageRoot -Recurse -Force
+    Write-Host ("Source package created: " + $sourceZip) -ForegroundColor Green
+
+    $patcherTemplate = Join-Path $PSScriptRoot "tools\patcher-package.zip"
+    if (Test-Path $patcherTemplate)
+    {
+        $patcherZip = Join-Path $dist ("AESX-Patcher-" + $version + "-补丁包.zip")
+        if (Test-Path $patcherZip) { Remove-Item $patcherZip -Force }
+        Copy-Item $patcherTemplate $patcherZip -Force
+        Write-Host ("Patcher package created: " + $patcherZip) -ForegroundColor Green
+    }
+    else
+    {
+        Write-Host "Warning: tools\patcher-package.zip not found; patcher was not copied to dist." -ForegroundColor Yellow
+    }
 
     Write-Host ("Mod package created: " + $zip) -ForegroundColor Green
     Write-Host "Extract the zip into the game's Mods folder (it creates Mods\ADOFAIEditorStudioX)."
